@@ -25,15 +25,29 @@ Matryoshka Quantization (MatQuant) is a recent quantization approach showing tha
 
 ## Installation
 
-Create a virtual environment and install dependencies (we recommend Python 3.12):
+Use **only the Conda environment `matgptq`** for this repository. On this
+machine it lives at `/mnt/raid/tzj/anaconda3/envs/matgptq`:
 
 ```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -r requirements.txt
+conda activate /mnt/raid/tzj/anaconda3/envs/matgptq
+python -c "import sys; print(sys.executable)"
 ```
 
-**Note:** The code has been tested with CUDA 12.4 and PyTorch 2.7.1
+If the environment is missing, stop and report it; do not fall back to another
+environment. Create/recreate it only when explicitly requested. `environment.yml`
+describes the isolated kernel-test dependencies (Python 3.11, PyTorch 2.7.1 with
+CUDA 12.8, pytest, and plotting/build tools). Keep caches and build outputs under
+`/mnt/raid/tzj`. Additional quantization dependencies from `requirements.txt`, if
+needed, must also be installed using this environment's `python -m pip`.
+
+**Upstream validation note:** The original code was tested with CUDA 12.4 and
+PyTorch 2.7.1. This checkout's `setup.py` hardcodes SM86; an A100/SM80 build needs
+an explicitly recorded target-architecture adaptation, not a kernel-source edit.
+
+For matched-input FP16 and signed-INT4 comparisons, see
+[the standalone CUTLASS benchmarks](inference_lib/README.md#matched-input-cutlass-benchmarks).
+The independent backends use the pinned `3rdparty/cutlass` submodule and the
+same `matgptq` environment; they do not change the production MatGPTQ build.
 
 ## Quantization
 
@@ -68,10 +82,16 @@ You can start by using our already quantized models at [ISTA-DASLab/MatGPTQ](htt
 To install the kernel run the following command:
 
 ```bash
-uv pip install --no-build-isolation -e . 
+python -m pip install --no-build-isolation -e .
 ```
 
-To deploy MatGPTQ models into various environment, you can use MatGPTQ with our vLLM plugin as followed (more information [here](https://docs.vllm.ai/en/latest/features/quantization/)). We recommend to use a clean and new environment (tested with vllm>=0.14.0):
+Run the installation command above only inside `matgptq` and with a compatible
+build target; the unmodified SM86 setup does not support this machine's A100.
+
+For model deployment, the vLLM plugin below is available (upstream tested with
+vllm>=0.14.0; more information [here](https://docs.vllm.ai/en/latest/features/quantization/)).
+Continue using `matgptq`; do not create or switch to a different environment.
+Installing optional deployment dependencies is separate from kernel benchmarking:
 
 ```python
 import vllm_matgptq

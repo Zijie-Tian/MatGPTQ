@@ -25,11 +25,20 @@ This layout deviates slightly from the `torch.nn.Linear` convention, enabling mo
 
 ## Installation
 
-To install the kernel run the following command (from the root directory):
+Use only the existing Conda environment `matgptq`; if it is missing, report it
+instead of falling back to another environment. From the repository root:
 
 ```bash
-uv pip install --no-build-isolation -e . 
+conda activate /mnt/raid/tzj/anaconda3/envs/matgptq
+python -c "import sys; print(sys.executable)"
 ```
+
+Install/build dependencies only with this environment's `python -m pip`, and
+keep builds/caches under `/mnt/raid/tzj`. See the root `environment.yml` for the
+kernel-test dependencies. The original `setup.py` targets SM86 and rejects SM80;
+for A100, use an isolated SM80 build with unchanged kernel sources and record
+the architecture flags. Setting `TORCH_CUDA_ARCH_LIST` alone does not override
+the hardcoded upstream `-gencode` flag.
 
 
 ## Running Tests
@@ -73,6 +82,125 @@ The results can be seen below:
   <em>Benchmark results comparison across muliple matrix dimensions with torch.matmul as the baseline. Our kernels achieve speedups between 3x and 5.6x in the memory-bound regime.</em>
  </center>
 </div>
+
+### Matched-input CUTLASS benchmarks
+
+`bench_cutlass_matgptq.py` provides one entrypoint with three subcommands.
+They share GPU/environment checks, timing, FP16 tile tuning and result writing;
+the original MatGPTQ kernel, packing and Triton benchmark are unchanged.
+
+| Subcommand | Comparison | Default workload |
+|---|---|---|
+| `dense` | MatGPTQ vs pre-dequantized CUTLASS/PyTorch FP16 | M={1,8,32}, K={1024,2048,4096,8192,16384}, N=4096; weight bits={2,3,4,6,8} |
+| `int4` | MatGPTQ W4A16, PyTorch FP16, CUTLASS FP16 and W4A4; optional fused W4A16 with `--include-w4a16` | Same M/K/N sweep, signed integer inputs/weights in [-8,7] |
+| `serial-batch` | All five methods, one same-stream 2D GEMM per problem | M=512, K=N=4096, batch_count={1,8,32} |
+
+Here `A[M,K] @ W[N,K].T -> Y[M,N]`; the single-GEMM result field `batch`
+means M, not the independent `batch_count` used by `serial-batch`.
+Group size is 128. Integer-valued synthetic inputs permit matched numerical
+comparisons; they do **not** measure real activation-quantization quality.
+
+#### Setup and execution
+
+Run from the repository root in the existing `matgptq` environment. MatGPTQ
+must already be installed for the selected GPU. Each CUTLASS precision is
+built separately on first explicit load, using CUDA 12.8 and the pinned
+`3rdparty/cutlass` submodule; caches and artifacts stay under `/mnt/raid/tzj`.
+Importing the benchmark or loader does not import Torch or initialize CUDA.
+
+```bash
+conda activate /mnt/raid/tzj/anaconda3/envs/matgptq
+: "${GPU_INDEX:?Select a physical GPU explicitly}"
+: "${BENCH_OUT:?Choose a new output directory under /mnt/raid/tzj}"
+export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i "$GPU_INDEX" --query-gpu=uuid --format=csv,noheader)"
+export CUDA_HOME=/usr/local/cuda-12.8
+export PYTHONDONTWRITEBYTECODE=1
+
+python -m pytest inference_lib/test_bench_cutlass_utils.py inference_lib/test_cutlass_matmul.py \
+  --import-mode=importlib -q -p no:cacheprovider --basetemp "$BENCH_OUT/pytest"
+python -m inference_lib.bench_cutlass_matgptq dense \
+  --gpu-index "$GPU_INDEX" --output-dir "$BENCH_OUT" --smoke
+python -m inference_lib.bench_cutlass_matgptq int4 \
+  --gpu-index "$GPU_INDEX" --output-dir "$BENCH_OUT" --include-w4a16 --smoke
+python -m inference_lib.bench_cutlass_matgptq serial-batch \
+  --gpu-index "$GPU_INDEX" --output-dir "$BENCH_OUT" --smoke
+```
+
+Remove `--smoke` for the default workloads; use each subcommand's `--help`
+for timing options. Dense/INT4 smoke uses M={1,8,32}, K=1024, N=128;
+serial-batch smoke uses M=16, K=1024, N=128 and batch_count={1,2}.
+The serial workload also accepts `--batch-counts`, `--m`, `--k`, `--n`, and
+`--weight-mode independent|shared`. Independent mode allocates separate weight
+bundles; shared mode reuses one bundle while keeping activations independent.
+
+Use `python -m ...`, not a script path, to avoid the unbuilt source package
+shadowing the installed MatGPTQ extension. Existing result files are never
+overwritten. JSON/CSV/Markdown outputs retain the `*_cutlass_*`, `*_w4a4_*`,
+`*_five_backends_*` and `*_serial_batched_*` naming; dense runs also plot latency.
+The former separate INT4 and batched entrypoints are replaced by these subcommands.
+
+GPU process exclusion remains strict by default. For explicitly authorized
+shared use, pass `--allow-resident-processes`; only PIDs present before CUDA
+initialization are allowed. New foreign PIDs abort the benchmark. GPU tests
+separately use `MATGPTQ_TEST_ALLOW_RESIDENT_PROCESSES=1` for the same opt-in.
+Shared-device results are labeled; sampled low utilization is not proof of
+exclusive measurements. CPU tests can run with `CUDA_VISIBLE_DEVICES=""`.
+
+#### Backend contracts
+
+`load_cutlass_backend(precision=...)` loads one independently compiled module;
+all kernels use the current PyTorch CUDA stream.
+
+| Precision | `matmul` arguments | Output and constraints |
+|---|---|---|
+| `fp16` (default) | `x[M,K], weight[N,K], tile_id` | FP16 output, FP32 accumulation; K/N multiples of 8, 16-byte-aligned pointers |
+| `w4a4` | `packed_x[M,K/2], packed_weight[N,K/2]` | Raw INT32 accumulation/epilogue/output; logical K multiple of 32, N multiple of 4, 16-byte-aligned pointers |
+| `w4a16` | `x[M,K], packed_weight[N,K/2], scales, group_size=128` | FP16 output, FP32 accumulation; positive M/N and even K, including tails and unaligned packed pointers |
+
+All operands are contiguous, same-device CUDA tensors. FP16 inputs/scales use
+`float16`; packed operands use `uint8`, with the even element in the low nibble
+and odd element in the high nibble, signed two's-complement codes in [-8,7].
+`cutlass_backend.pack_int4` prepares this format outside timing; it is not
+MatGPTQ's bit-plane layout.
+
+FP16 exposes eight SM80 tile candidates. W4A4 uses one fixed tile
+(CTA 64x128x256, warp 32x64x256, MMA 16x8x64, three stages), without scales or
+dequantization. Its output is checked exactly before any FP16 conversion;
+tests include accumulators beyond FP16 range and FP32 exact-integer precision.
+
+W4A16 is a **project-owned, untuned fused reference**, not an upstream tuned
+mixed-input `device::Gemm`. Its fixed 16x64x32 CTA uses four warps and
+single-buffer synchronous staging: decode/scale the current packed tile into
+FP16 shared memory, then CUTLASS warp MMA. No full global FP16 weight expansion
+is performed. Group sizes are -1/32/128; positive sizes must divide K.
+Scales have shape `[N,K/group_size]`, or `[N,1]` for -1. Reconstruction rounds
+`signed_code * scale` to FP16 **before** MMA; arbitrary zero points are unsupported.
+
+For integer comparisons, MatGPTQ uses `q=w+8, scale=1/16, bits=4`, while fused
+W4A16 uses unit scales, so both reconstruct the same logical weights. Native
+tests additionally cover fractional activations and nonuniform scales.
+
+#### Measurement scope
+
+- Correctness precedes timing. Packing, transfer, dense dequantization, reference
+  construction and tuning are excluded; fused dequantization remains inside GEMM.
+- FP16 selection uses a separate short warm sweep: once per shape in dense/INT4,
+  reused across dense bitwidths; once on the first matrix for serial-batch,
+  reused across batch counts. This is not a library-wide optimum.
+- `--cache-mode warm` amortizes CUDA Graph replay. `flushed` performs an untimed
+  256 MiB sweep before a single-forward graph (a complete batch for serial-batch),
+  not before each constituent GEMM. Event/replay overhead differs, so the gap
+  between modes is not a pure cache-effect measurement. Warm replay does not
+  imply all independent weight sets fit in L2.
+- Serial-batch is a loop, not a native batched/grouped kernel, flattening or
+  `torch.bmm`. `total_batch_us` covers all problems; `per_gemm_us` is division by
+  batch_count, not independently measured latency.
+- Nominal operations are `2*M*N*K` per GEMM, multiplied by batch_count for a
+  serial batch. W4A4 reports integer TOP/s and writes INT32; floating backends
+  report effective TFLOP/s and write FP16. Output traffic therefore differs.
+- Reports retain raw samples, numerical validation, selected tiles, source/binary
+  hashes, build flags and software/GPU metadata. Do not combine historical runs
+  from different GPUs into a purported matched comparison.
 
 ### End-to-End Benchmarks
 
@@ -120,7 +248,11 @@ Results can be seen below:
 
 ## Deployment
 
-To deploy MatGPTQ models into various environment, you can use MatGPTQ with our vLLM plugin as followed (more information [here](https://docs.vllm.ai/en/latest/features/quantization/)). We recommend to use a clean and new environment (tested with vllm>=0.14.0):
+For deployment, use the vLLM plugin below inside the same `matgptq` environment
+(upstream tested with vllm>=0.14.0; more information
+[here](https://docs.vllm.ai/en/latest/features/quantization/)). Do not create or
+switch to another environment. Optional deployment dependencies are separate
+from the standalone kernel benchmark dependencies:
 
 ```python
 import vllm_matgptq

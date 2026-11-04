@@ -1,0 +1,23 @@
+name: matgptq
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - setuptools
+  - wheel
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.7.1+cu128
+      - numpy>=1.26,<3
+      - matplotlib>=3.8,<4
+      - pytest>=8,<9
+      - ninja
+variables:
+  CUDA_HOME: /usr/local/cuda-12.8
+  TMPDIR: /mnt/raid/tzj/.cache/matgptq/tmp
+  PIP_CACHE_DIR: /mnt/raid/tzj/.cache/pip
+  TORCH_EXTENSIONS_DIR: /mnt/raid/tzj/.cache/matgptq/torch_extensions
+  MPLCONFIGDIR: /mnt/raid/tzj/.cache/matgptq/matplotlib
+  PYTHONNOUSERSITE: "1"
