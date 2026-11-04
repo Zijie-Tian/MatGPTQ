@@ -336,11 +336,11 @@ template <class T> __device__ __host__ const T &__min(const T &a, const T &b) { 
 
 template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
 __global__ void gptq_matryoshka(u32 m, u32 n,
-                                // W 1st order stats
+                                // Packed weight bit segments; each pointer already addresses its segment base.
                                 const u32 *__restrict__ v0_lower_ptr, const u32 *__restrict__ v0_higher_ptr, const u32 *__restrict__ v1_ptr, const u32 *__restrict__ v2_ptr,
                                 const u32 *__restrict__ v3_lower_ptr, const u32 *__restrict__ v3_higher_ptr, const u32 *__restrict__ v4_lower_ptr, const u32 *__restrict__ v4_higher_ptr,
                                 const typename Weight_t::Group_t *__restrict__ scales, const Load_t *__restrict__ x,
-                                // Output
+                                // Output is stored as [sample, output channel].
                                 typename Weight_t::Scalar_t *__restrict__ y_fp16) {
   /*
                               K         K
@@ -354,6 +354,21 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
            │  block m-1  │ │     │   │     │
            └─────────────┘ └─────┘   └─────┘
   */
+  /*
+   * Logical computation: W_tile[16, n] * X_tile^T[n, K] -> Y_tile^T[16, K].
+   * m: output channels; n: input channels/reduction length; K: samples per block.
+   * This Tensor Core path uses K = TC_K = 8; MMA k16 is the reduction length per instruction.
+   * The current host configuration uses BLOCK_HEIGHT = 1 and 256 threads/8 warps per block for n >= 256.
+   * blockIdx.x selects 16 output channels; blockIdx.y selects 8 samples.
+   * Warps partition n and compute partial sums for the same output tile, then reduce within the block (Sliced-K).
+   *
+   * Main loop nesting: iteration_id (input pages) -> it (rounds per page) -> j (4 MMA instructions).
+   * rep loops submit data copies; a copy iteration is not an MMA iteration.
+   * Example: n=4096, K=8, PAGE_SIZE_FP32=4096 gives 4 pages with 2 rounds per page.
+   *     Each round processes 16x64 weights per warp; 8 warps cover 512 input channels in total.
+   * _frag_c accumulates across all pages; the final reduction merges warp partial sums, not separate page results.
+  */
+  // 1. Thread layout and addressing. Shared memory holds input first, then reduction/output data.
   extern __shared__ __align__(16) half2 s_x2[];
 
   auto *s_x2_tc = reinterpret_cast<typename Weight_t::Group_t *>(s_x2);
@@ -364,25 +379,33 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
   static constexpr int NUM_FRAG_C_ELEMENTS = 4;
   static constexpr u32 WARP_COUNT = UPDIV(THREAD_COUNT, WARP_SIZE);
 
-  // We now need to accumulate the results from dense and sparse computations.
+  // Warps cover different reduction positions for the same output tile; their partial sums must be combined.
   static constexpr u32 WARPS_PER_TILE_WIDTH = THREAD_COUNT / 32;
 
   const u32 t_x = threadIdx.x;
   const u32 thread_xy = t_x + (threadIdx.y * blockDim.x);
   const u32 lane_id = t_x & 0x1f;
   const u32 tile_row_id = blockIdx.x * BLOCK_HEIGHT + threadIdx.y;
+  // Count input storage in 4-byte units, each holding two FP16/BF16 values; no FP32 conversion is involved.
   const u32 total_x_fp32 = n * K / 2;
+  // Total input pages/outer-loop iterations, not the number of concurrently active pipeline buffers.
   const u32 pipeline_stages = UPDIV(total_x_fp32, PAGE_SIZE_FP32);
 
-  const u32 weights_offset0 = tile_row_id * n / 2 + thread_xy; // Simplified from tile_row_id * (n / 16) * 16 + thread_xy;
+  // Each aligned 16xn weight tile occupies (n/64)*32 = n/2 u32 entries in each v* segment.
+  // Add the thread index to locate its first packed record; the offset counts u32 elements, not bytes.
+  const u32 weights_offset0 = tile_row_id * n / 2 + thread_xy;
   const u32 subwarp_id = t_x / WARP_SIZE;
   const u32 warp_id = thread_xy / WARP_SIZE;
 
   y_fp16 += blockIdx.y * m * K + tile_row_id * BETA1;
+  // Create an alias only; s_acc receives partial sums after computation over all input pages finishes.
   auto s_acc = reinterpret_cast<float *>(s_x2_tc) + threadIdx.y * WARPS_PER_TILE_WIDTH * WARP_SIZE * NUM_FRAG_C_ELEMENTS;
+  // x advances in 128-bit Load_t units, each containing 8 FP16/BF16 input elements.
   x += blockIdx.y * n * K / 8 + warp_id * (n / 8) + lane_id;
   auto s_b_ptr_base = s_x2_tc + (4 * subwarp_id) * BETA1 * K / 2 + 4 * lane_id;
 
+  // Each thread has its own pointer values; += moves its read position without changing weight data.
+  // const qualifies the pointee. The same index selects corresponding weight bits in all enabled v* segments.
   v0_lower_ptr += weights_offset0;
   v0_higher_ptr += weights_offset0;
 
@@ -404,7 +427,9 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
     v4_higher_ptr += weights_offset0;
   }
 
+  // 2. Page capacity and quantization scales. With TC_K=8, 4096 four-byte units cover 1024 input channels.
   static constexpr u32 SMEM_HEIGHT_FP16 = (2 * PAGE_SIZE_FP32) / TC_K;
+  // Per-page advance of the input copy count: PAGE_SIZE_FP32/4 Load_t units when K=TC_K=8.
   static constexpr u32 HEIGHT_OFFSET = PAGE_SIZE_FP32 / (K * 4) * TC_K;
 
   static constexpr u32 S_SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : ((SMEM_HEIGHT_FP16 / GROUP_SIZE) * 8);
@@ -417,14 +442,15 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
   FragC<> _frag_c;
 
 #pragma unroll
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 4; i++) { // Initialize 4 FP32 accumulators per thread once, before processing any page.
     _frag_c[i] = 0.0f;
-  }
+  } // for i: accumulator initialization ends; page changes do not reset these values.
 
-  // TODO: This is horrible - scales need to be eventually reordered so that the loads can be done in Group_t with bank-conflict free loads.
-  typename Weight_t::Scalar_t *s_scales_fp16 = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales); // We use this in case group_size == -1.
+  // TODO: Reorder scales to support Group_t loads without shared-memory bank conflicts.
+  typename Weight_t::Scalar_t *s_scales_fp16 = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales); // Used for final scaling when GROUP_SIZE=-1.
   typename Weight_t::Scalar_t *s_scales_fp16_lower_ptr = nullptr, *s_scales_fp16_higher_ptr = nullptr;
 
+  // GROUP_SIZE=-1 uses one scale per output channel; otherwise scales also vary by quantization group along n.
   if constexpr (GROUP_SIZE == -1) {
     scales += tile_row_id * 8;
   } else {
@@ -432,18 +458,21 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
   }
 
   if constexpr (GROUP_SIZE == -1) {
-    for (u32 i = thread_xy; i < S_SCALE_COUNT_32; i += THREAD_COUNT) {
+    for (u32 i = thread_xy; i < S_SCALE_COUNT_32; i += THREAD_COUNT) { // Cooperatively load per-channel scales once.
       s_scales[i] = scales[i];
-    }
+    } // for i: per-channel scale loading ends.
   }
 
   __syncthreads();
 
   ColValT<typename Weight_t::Scalar_t> colval{._ = 0u};
 
+  // 3. Page loop. Global input, weight and group-scale read positions advance while shared memory is reused.
   auto scale128_ptr = reinterpret_cast<const Load_t *>(scales) + thread_xy;
+  // height_fp128_iter tracks remaining input copy units; max_glob_loads tracks remaining input channels.
+  // height_offset advances per page but is not read elsewhere in this function.
   for (u32 iteration_id = 0, height_offset = 0, height_fp128_iter = n, max_glob_loads = n; iteration_id < pipeline_stages;
-       iteration_id++, height_offset += HEIGHT_OFFSET, height_fp128_iter -= HEIGHT_OFFSET, max_glob_loads -= SMEM_HEIGHT_FP16) {
+       iteration_id++, height_offset += HEIGHT_OFFSET, height_fp128_iter -= HEIGHT_OFFSET, max_glob_loads -= SMEM_HEIGHT_FP16) { // L1: process one input page.
     if constexpr (GROUP_SIZE != -1) {
       if constexpr (GROUP_SIZE < 128) {
         s_scales_fp16_lower_ptr = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales) + warp_id * 16 * 2 + (lane_id / 4);
@@ -466,7 +495,7 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
 
     auto s_scale128_ptr = reinterpret_cast<Load_t *>(s_scales) + thread_xy;
 
-    auto move_scales_pred = [&]() {
+    auto move_scales_pred = [&]() { // Copy helper: use the current load count to predicate async group-scale copies.
       if constexpr (GROUP_SIZE != -1) {
         if (t < S_SCALE_COUNT_128) {
           cp_async128_scales(s_scale128_ptr, scale128_ptr);
@@ -475,12 +504,12 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
           __pipeline_commit();
         }
       }
-    };
+    }; // move_scales_pred: submit copies only; wait and synchronize below before reading shared memory.
 
     auto s_x_128_ptr = s_x_128 + lane_id * TC_K + warp_id;
 
 #pragma unroll
-    for (int rep = 0; rep < 4; rep++) {
+    for (int rep = 0; rep < 4; rep++) { // Copy loop A: each thread attempts up to 4 input copies of 128 bits each.
       move_scales_pred();
       if (t < height_fp128) {
         cp_async128(s_x_128_ptr, x);
@@ -488,9 +517,11 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
         s_x_128_ptr += SMEM_OFFSET;
         x += MEM_OFFSET;
       }
-    }
+    } // for rep: initial page copies have been submitted, but may still be pending.
     __pipeline_commit();
 
+    // The valid input channels in this page determine its compute rounds; each warp covers 4*16=64 channels per round.
+    // Typical case: num_iterations = 1024 / (8*64) = 2; num_iterations_pred is the warp offset within the page.
     u32 num_fp16_per_page_height = min(SMEM_HEIGHT_FP16, max_glob_loads);
     u32 num_iterations = UPDIV(num_fp16_per_page_height, (WARP_COUNT * 4 * 16));
     u32 num_iterations_pred = warp_id * 4 * 16;
@@ -498,9 +529,11 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
     auto s_b_ptr = s_b_ptr_base;
     Conv_t conv;
 
-    for (int it = 0; it < num_iterations; it++) {
+    for (int it = 0; it < num_iterations; it++) { // L2: one compute round, processing 16x64 weights per participating warp.
       u32 v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher;
       if (num_iterations_pred < num_fp16_per_page_height) {
+        // Read one record per bit segment; together they encode this thread's 32 weights for the next 4 MMA instructions.
+        // Advance by THREAD_COUNT to the next round's record; these weight pointers are not reset between pages.
         v0_lower = *v0_lower_ptr;
         v0_higher = *v0_higher_ptr;
         v0_lower_ptr += THREAD_COUNT;
@@ -530,7 +563,7 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
           v4_higher_ptr += THREAD_COUNT;
         }
 
-        for (int rep = 0; rep < 4; rep++) {
+        for (int rep = 0; rep < 4; rep++) { // Copy loop B: submit more input copies if any remain in this page.
           move_scales_pred();
           if (t < height_fp128) {
             cp_async128(s_x_128_ptr, x);
@@ -539,19 +572,21 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
             s_x_128_ptr += SMEM_OFFSET;
             x += MEM_OFFSET;
           }
-        }
-      }
+        } // for rep: additional copy submissions for this round end.
+      } // if participating warp: weight loads and additional copy submissions end.
 
-      cp_async_wait_all(); // TODO: Move this somewhere useful.
-      __syncthreads();     // TODO: Figure out why this is necessary?
+      cp_async_wait_all(); // Wait for async copies issued by this thread.
+      __syncthreads();     // Make input/scales copied by other threads available; warps without valid work also participate.
 
       if (num_iterations_pred < num_fp16_per_page_height) {
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < 4; j++) { // L3: 4 MMA instructions, advancing by 16 along n each time to cover 64 input channels.
           const auto SIXTEEN = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>(16.f));
           const auto MINUS = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>((1 << (BITS - 1))));
+          // Decode 8 weights per thread (4 half2/bfloat162 values); 32 threads collectively supply a 16x16 A tile.
           _frag_a = convert<Conv_t, BITS, Weight_t::Group_t, Weight_t::Group_t>(j, v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher, SIXTEEN, MINUS);
 
+          // Apply group scales before MMA; defer per-channel scaling (GROUP_SIZE=-1) until after the final reduction.
           if constexpr (GROUP_SIZE != -1) {
             if constexpr (GROUP_SIZE < 128) {
               _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
@@ -567,43 +602,47 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
           }
 
           __ldsm2(_frag_b, s_b_ptr + j * K * 16 / 2);
+          // C <- A*B + C: accumulate into the same _frag_c across j, it and iteration_id.
           mma(_frag_a, _frag_b, _frag_c);
-        }
+        } // L3 / for j: this warp's 4 MMA instructions end; _frag_c retains its accumulated partial sum.
 
         if constexpr (GROUP_SIZE != -1) {
           s_scales_fp16_lower_ptr += (16 * (WARP_COUNT * 64)) / GROUP_SIZE;
           s_scales_fp16_higher_ptr += (16 * (WARP_COUNT * 64)) / GROUP_SIZE;
         }
 
+        // Skip the reduction positions covered by all warps this round: 512 input channels with 8 warps.
         s_b_ptr += (WARP_COUNT * 4 * K * 16) / 2;
         num_iterations_pred += WARP_COUNT * 64;
-      }
-    }
+      } // if participating warp: compute and advance within the page.
+    } // L2 / for it: all compute rounds for this page end.
 
-    __syncthreads();
-  }
+    __syncthreads(); // Finish reading this page before shared memory is reused by the next page or final reduction.
+  } // L1 / for iteration_id: all pages end; each warp has accumulated all of its assigned reduction positions.
 
   
+  // 4. Cross-warp reduction: reuse input shared memory; warps 1..7 store partial sums while warp 0 retains its own.
   if (subwarp_id) {
 #pragma unroll
-    for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) {
+    for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) { // Store partial sums: each thread writes its 4 FP32 accumulator elements.
       s_acc[(subwarp_id - 1) * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + i] = _frag_c[i];
-    }
+    } // for i: this thread's partial-sum stores end.
   }
 
-  __syncthreads();
+  __syncthreads(); // Wait for all partial-sum stores before warp 0 reads and adds them.
 
   if (!subwarp_id) {
 #pragma unroll
-    for (int i = 0; i < WARPS_PER_TILE_WIDTH - 1; i++) {
+    for (int i = 0; i < WARPS_PER_TILE_WIDTH - 1; i++) { // Reduction outer loop: visit the partial sums from each other warp.
 #pragma unroll
-      for (int j = 0; j < NUM_FRAG_C_ELEMENTS; j++) {
+      for (int j = 0; j < NUM_FRAG_C_ELEMENTS; j++) { // Reduction inner loop: add the 4 corresponding output elements for this lane.
         _frag_c.elems[j] += s_acc[i * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + j];
-      }
-    }
-  }
+      } // for j: the 4 corresponding elements from one warp have been added.
+    } // for i: all other warp partial sums have been added.
+  } // if warp 0: holds the fully reduced output tile, with 4 elements per thread.
 
 
+  // 5. Reorder warp 0's MMA fragments into [sample, 16 output channels] for contiguous output stores.
   __syncthreads();
   if (!warp_id) {
     auto c = _frag_c.elems;
@@ -613,12 +652,14 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
     auto col = (threadID_in_group * 2) + (0 & 0x1);
 
     if constexpr (GROUP_SIZE == -1) {
+      // Per-channel scales do not vary along the reduction dimension, so apply them after summing all partial results.
       c[0] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
       c[1] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
       c[2] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
       c[3] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
     }
 
+    // Reorder
     s_acc[col * BETA1 + row] = c[0];
     s_acc[(col + 1) * BETA1 + row] = c[1];
     row = groupID + 8;
@@ -627,11 +668,360 @@ __global__ void gptq_matryoshka(u32 m, u32 n,
   }
   __syncthreads();
 
-  for (u32 i = t_x; i < BETA1 * K; i += THREAD_COUNT) {
+  for (u32 i = t_x; i < BETA1 * K; i += THREAD_COUNT) { // Output loop: cooperatively store the 16*K results.
+    // Apply the bitwidth-dependent scaling and convert to FP16/BF16; the global output sample stride is m.
     static constexpr float SCALE = static_cast<float>(1 << (8 - BITS)); // NOLINT(*-use-auto)
     y_fp16[m * (i / BETA1) + i % BETA1] = fp32_to_fp16<typename Weight_t::Scalar_t>(s_acc[i] * SCALE);
+  } // for i: output tile stores end.
+} // gptq_matryoshka: end of the Tensor Core path.
+
+// Alternate Tensor Core entry: only the activation shared-memory layout differs from V1.
+template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
+__global__ void gptq_matryoshkaV2(u32 m, u32 n,
+                                // Packed weight bit segments; each pointer already addresses its segment base.
+                                const u32 *__restrict__ v0_lower_ptr, const u32 *__restrict__ v0_higher_ptr, const u32 *__restrict__ v1_ptr, const u32 *__restrict__ v2_ptr,
+                                const u32 *__restrict__ v3_lower_ptr, const u32 *__restrict__ v3_higher_ptr, const u32 *__restrict__ v4_lower_ptr, const u32 *__restrict__ v4_higher_ptr,
+                                const typename Weight_t::Group_t *__restrict__ scales, const Load_t *__restrict__ x,
+                                // Output is stored as [sample, output channel].
+                                typename Weight_t::Scalar_t *__restrict__ y_fp16) {
+  /*
+                              K         K
+           ┌─────────────┐ ┌─────┐   ┌─────┐
+           │   block 0   │ │     │   │     │
+           ├─────────────┤ │     │   │     │
+           │   block 1   │ │     │   │     │
+           └─────────────┘ │  X  │ = │  Y  │
+           │    ...      │ │     │   │     │
+           ┌─────────────┐ │     │   │     │
+           │  block m-1  │ │     │   │     │
+           └─────────────┘ └─────┘   └─────┘
+  */
+  /*
+   * Logical computation: W_tile[16, n] * X_tile^T[n, K] -> Y_tile^T[16, K].
+   * m: output channels; n: input channels/reduction length; K: samples per block.
+   * This Tensor Core path uses K = TC_K = 8; MMA k16 is the reduction length per instruction.
+   * The current host configuration uses BLOCK_HEIGHT = 1 and 256 threads/8 warps per block for n >= 256.
+   * blockIdx.x selects 16 output channels; blockIdx.y selects 8 samples.
+   * Warps partition n and compute partial sums for the same output tile, then reduce within the block (Sliced-K).
+   *
+   * Main loop nesting: iteration_id (input pages) -> it (rounds per page) -> j (4 MMA instructions).
+   * rep loops submit data copies; a copy iteration is not an MMA iteration.
+   * Example: n=4096, K=8, PAGE_SIZE_FP32=4096 gives 4 pages with 2 rounds per page.
+   *     Each round processes 16x64 weights per warp; 8 warps cover 512 input channels in total.
+   * _frag_c accumulates across all pages; the final reduction merges warp partial sums, not separate page results.
+  */
+  // 1. Thread layout and addressing. Shared memory holds input first, then reduction/output data.
+  extern __shared__ __align__(16) half2 s_x2[];
+
+  auto *s_x2_tc = reinterpret_cast<typename Weight_t::Group_t *>(s_x2);
+
+  static constexpr u32 WARP_SIZE = 32;
+  static constexpr int BETA1 = 16;
+  static constexpr u32 ROW_OFFSETS_SIZE = BLOCK_HEIGHT;
+  static constexpr int NUM_FRAG_C_ELEMENTS = 4;
+  static constexpr u32 WARP_COUNT = UPDIV(THREAD_COUNT, WARP_SIZE);
+
+  // Warps cover different reduction positions for the same output tile; their partial sums must be combined.
+  static constexpr u32 WARPS_PER_TILE_WIDTH = THREAD_COUNT / 32;
+
+  const u32 t_x = threadIdx.x;
+  const u32 thread_xy = t_x + (threadIdx.y * blockDim.x);
+  const u32 lane_id = t_x & 0x1f;
+  const u32 tile_row_id = blockIdx.x * BLOCK_HEIGHT + threadIdx.y;
+  // Count input storage in 4-byte units, each holding two FP16/BF16 values; no FP32 conversion is involved.
+  const u32 total_x_fp32 = n * K / 2;
+  // Total input pages/outer-loop iterations, not the number of concurrently active pipeline buffers.
+  const u32 pipeline_stages = UPDIV(total_x_fp32, PAGE_SIZE_FP32);
+
+  // Each aligned 16xn weight tile occupies (n/64)*32 = n/2 u32 entries in each v* segment.
+  // Add the thread index to locate its first packed record; the offset counts u32 elements, not bytes.
+  const u32 weights_offset0 = tile_row_id * n / 2 + thread_xy;
+  const u32 subwarp_id = t_x / WARP_SIZE;
+  const u32 warp_id = thread_xy / WARP_SIZE;
+
+  y_fp16 += blockIdx.y * m * K + tile_row_id * BETA1;
+  // Create an alias only; s_acc receives partial sums after computation over all input pages finishes.
+  auto s_acc = reinterpret_cast<float *>(s_x2_tc) + threadIdx.y * WARPS_PER_TILE_WIDTH * WARP_SIZE * NUM_FRAG_C_ELEMENTS;
+  // x advances in 128-bit Load_t units, each containing 8 FP16/BF16 input elements.
+  x += blockIdx.y * n * K / 8 + warp_id * (n / 8) + lane_id;
+  auto s_b_ptr_base = s_x2_tc + (4 * subwarp_id) * BETA1 * K / 2 + 4 * lane_id;
+
+  // Each thread has its own pointer values; += moves its read position without changing weight data.
+  // const qualifies the pointee. The same index selects corresponding weight bits in all enabled v* segments.
+  v0_lower_ptr += weights_offset0;
+  v0_higher_ptr += weights_offset0;
+
+  if constexpr (BITS >= 3) {
+    v1_ptr += weights_offset0;
   }
-}
+
+  if constexpr (BITS >= 4) {
+    v2_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 6) {
+    v3_lower_ptr += weights_offset0;
+    v3_higher_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 8) {
+    v4_lower_ptr += weights_offset0;
+    v4_higher_ptr += weights_offset0;
+  }
+
+  // 2. Page capacity and quantization scales. With TC_K=8, 4096 four-byte units cover 1024 input channels.
+  static constexpr u32 SMEM_HEIGHT_FP16 = (2 * PAGE_SIZE_FP32) / TC_K;
+  // Per-page advance of the input copy count: PAGE_SIZE_FP32/4 Load_t units when K=TC_K=8.
+  static constexpr u32 HEIGHT_OFFSET = PAGE_SIZE_FP32 / (K * 4) * TC_K;
+
+  static constexpr u32 S_SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : ((SMEM_HEIGHT_FP16 / GROUP_SIZE) * 8);
+  const u32 S_SCALE_COUNT_128 = min(((n / GROUP_SIZE) * 8) / 4, S_SCALE_COUNT_32 / 4);
+
+  __shared__ __align__(16) typename Weight_t::Group_t s_scales[S_SCALE_COUNT_32];
+
+  typename Weight_t::FragA _frag_a;
+  typename Weight_t::FragB _frag_b;
+  FragC<> _frag_c;
+
+#pragma unroll
+  for (int i = 0; i < 4; i++) { // Initialize 4 FP32 accumulators per thread once, before processing any page.
+    _frag_c[i] = 0.0f;
+  } // for i: accumulator initialization ends; page changes do not reset these values.
+
+  // TODO: Reorder scales to support Group_t loads without shared-memory bank conflicts.
+  typename Weight_t::Scalar_t *s_scales_fp16 = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales); // Used for final scaling when GROUP_SIZE=-1.
+  typename Weight_t::Scalar_t *s_scales_fp16_lower_ptr = nullptr, *s_scales_fp16_higher_ptr = nullptr;
+
+  // GROUP_SIZE=-1 uses one scale per output channel; otherwise scales also vary by quantization group along n.
+  if constexpr (GROUP_SIZE == -1) {
+    scales += tile_row_id * 8;
+  } else {
+    scales += tile_row_id * 8 * (n / GROUP_SIZE);
+  }
+
+  if constexpr (GROUP_SIZE == -1) {
+    for (u32 i = thread_xy; i < S_SCALE_COUNT_32; i += THREAD_COUNT) { // Cooperatively load per-channel scales once.
+      s_scales[i] = scales[i];
+    } // for i: per-channel scale loading ends.
+  }
+
+  __syncthreads();
+
+  ColValT<typename Weight_t::Scalar_t> colval{._ = 0u};
+
+  // 3. Page loop. Global input, weight and group-scale read positions advance while shared memory is reused.
+  auto scale128_ptr = reinterpret_cast<const Load_t *>(scales) + thread_xy;
+  // height_fp128_iter tracks remaining input copy units; max_glob_loads tracks remaining input channels.
+  // height_offset advances per page but is not read elsewhere in this function.
+  for (u32 iteration_id = 0, height_offset = 0, height_fp128_iter = n, max_glob_loads = n; iteration_id < pipeline_stages;
+       iteration_id++, height_offset += HEIGHT_OFFSET, height_fp128_iter -= HEIGHT_OFFSET, max_glob_loads -= SMEM_HEIGHT_FP16) { // L1: process one input page.
+    if constexpr (GROUP_SIZE != -1) {
+      if constexpr (GROUP_SIZE < 128) {
+        s_scales_fp16_lower_ptr = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales) + warp_id * 16 * 2 + (lane_id / 4);
+        s_scales_fp16_higher_ptr = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales) + warp_id * 16 * 2 + 8 + (lane_id / 4);
+      } else {
+        s_scales_fp16_lower_ptr = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales) + (warp_id / 2) * 16 + (lane_id / 4);
+        s_scales_fp16_higher_ptr = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales) + (warp_id / 2) * 16 + 8 + (lane_id / 4);
+      }
+    }
+
+    const auto height_fp128 = min(height_fp128_iter, HEIGHT_OFFSET);
+
+    auto s_x_128 = reinterpret_cast<Load_t *>(s_x2_tc);
+
+    static constexpr int MEM_OFFSET = WARP_SIZE;
+    static constexpr int SMEM_OFFSET = THREAD_COUNT;
+    int SCALE_SMEM_OFFSET = min(S_SCALE_COUNT_128, THREAD_COUNT);
+
+    u32 t = thread_xy;
+
+    auto s_scale128_ptr = reinterpret_cast<Load_t *>(s_scales) + thread_xy;
+
+    auto move_scales_pred = [&]() { // Copy helper: use the current load count to predicate async group-scale copies.
+      if constexpr (GROUP_SIZE != -1) {
+        if (t < S_SCALE_COUNT_128) {
+          cp_async128_scales(s_scale128_ptr, scale128_ptr);
+          s_scale128_ptr += SCALE_SMEM_OFFSET;
+          scale128_ptr += SCALE_SMEM_OFFSET;
+          __pipeline_commit();
+        }
+      }
+    }; // move_scales_pred: submit copies only; wait and synchronize below before reading shared memory.
+
+    // XOR the row bits with the K-chunk bits in 16-byte units.
+    // THREAD_COUNT=256 chunk advances preserve this permutation.
+    const u32 s_x_128_offset = lane_id * TC_K + warp_id;
+    auto s_x_128_ptr = s_x_128 + (s_x_128_offset ^ ((s_x_128_offset >> 3) & 7u));
+
+#pragma unroll
+    for (int rep = 0; rep < 4; rep++) { // Copy loop A: each thread attempts up to 4 input copies of 128 bits each.
+      move_scales_pred();
+      if (t < height_fp128) {
+        cp_async128(s_x_128_ptr, x);
+        t += THREAD_COUNT;
+        s_x_128_ptr += SMEM_OFFSET;
+        x += MEM_OFFSET;
+      }
+    } // for rep: initial page copies have been submitted, but may still be pending.
+    __pipeline_commit();
+
+    // The valid input channels in this page determine its compute rounds; each warp covers 4*16=64 channels per round.
+    // Typical case: num_iterations = 1024 / (8*64) = 2; num_iterations_pred is the warp offset within the page.
+    u32 num_fp16_per_page_height = min(SMEM_HEIGHT_FP16, max_glob_loads);
+    u32 num_iterations = UPDIV(num_fp16_per_page_height, (WARP_COUNT * 4 * 16));
+    u32 num_iterations_pred = warp_id * 4 * 16;
+
+    auto s_b_ptr = s_b_ptr_base;
+    Conv_t conv;
+
+    for (int it = 0; it < num_iterations; it++) { // L2: one compute round, processing 16x64 weights per participating warp.
+      u32 v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher;
+      if (num_iterations_pred < num_fp16_per_page_height) {
+        // Read one record per bit segment; together they encode this thread's 32 weights for the next 4 MMA instructions.
+        // Advance by THREAD_COUNT to the next round's record; these weight pointers are not reset between pages.
+        v0_lower = *v0_lower_ptr;
+        v0_higher = *v0_higher_ptr;
+        v0_lower_ptr += THREAD_COUNT;
+        v0_higher_ptr += THREAD_COUNT;
+
+        if constexpr (BITS >= 3) {
+          v1 = *v1_ptr;
+          v1_ptr += THREAD_COUNT;
+        }
+
+        if constexpr (BITS >= 4) {
+          v2 = *v2_ptr;
+          v2_ptr += THREAD_COUNT;
+        }
+
+        if constexpr (BITS >= 6) {
+          v3_lower = *v3_lower_ptr;
+          v3_higher = *v3_higher_ptr;
+          v3_lower_ptr += THREAD_COUNT;
+          v3_higher_ptr += THREAD_COUNT;
+        }
+
+        if constexpr (BITS >= 8) {
+          v4_lower = *v4_lower_ptr;
+          v4_higher = *v4_higher_ptr;
+          v4_lower_ptr += THREAD_COUNT;
+          v4_higher_ptr += THREAD_COUNT;
+        }
+
+        for (int rep = 0; rep < 4; rep++) { // Copy loop B: submit more input copies if any remain in this page.
+          move_scales_pred();
+          if (t < height_fp128) {
+            cp_async128(s_x_128_ptr, x);
+            __pipeline_commit();
+            t += THREAD_COUNT;
+            s_x_128_ptr += SMEM_OFFSET;
+            x += MEM_OFFSET;
+          }
+        } // for rep: additional copy submissions for this round end.
+      } // if participating warp: weight loads and additional copy submissions end.
+
+      cp_async_wait_all(); // Wait for async copies issued by this thread.
+      __syncthreads();     // Make input/scales copied by other threads available; warps without valid work also participate.
+
+      if (num_iterations_pred < num_fp16_per_page_height) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) { // L3: 4 MMA instructions, advancing by 16 along n each time to cover 64 input channels.
+          const auto SIXTEEN = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>(16.f));
+          const auto MINUS = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>((1 << (BITS - 1))));
+          // Decode 8 weights per thread (4 half2/bfloat162 values); 32 threads collectively supply a 16x16 A tile.
+          _frag_a = convert<Conv_t, BITS, Weight_t::Group_t, Weight_t::Group_t>(j, v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher, SIXTEEN, MINUS);
+
+          // Apply group scales before MMA; defer per-channel scaling (GROUP_SIZE=-1) until after the final reduction.
+          if constexpr (GROUP_SIZE != -1) {
+            if constexpr (GROUP_SIZE < 128) {
+              _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+              _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+              _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+              _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            } else {
+              _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+              _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+              _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+              _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+            }
+          }
+
+          // Swizzle the complete logical address, relative to the activation buffer.
+          const u32 s_b_128_offset = static_cast<u32>((s_b_ptr - s_x2_tc + j * K * 16 / 2) / 4);
+          __ldsm2(_frag_b, s_x_128 + (s_b_128_offset ^ ((s_b_128_offset >> 3) & 7u)));
+          // C <- A*B + C: accumulate into the same _frag_c across j, it and iteration_id.
+          mma(_frag_a, _frag_b, _frag_c);
+        } // L3 / for j: this warp's 4 MMA instructions end; _frag_c retains its accumulated partial sum.
+
+        if constexpr (GROUP_SIZE != -1) {
+          s_scales_fp16_lower_ptr += (16 * (WARP_COUNT * 64)) / GROUP_SIZE;
+          s_scales_fp16_higher_ptr += (16 * (WARP_COUNT * 64)) / GROUP_SIZE;
+        }
+
+        // Skip the reduction positions covered by all warps this round: 512 input channels with 8 warps.
+        s_b_ptr += (WARP_COUNT * 4 * K * 16) / 2;
+        num_iterations_pred += WARP_COUNT * 64;
+      } // if participating warp: compute and advance within the page.
+    } // L2 / for it: all compute rounds for this page end.
+
+    __syncthreads(); // Finish reading this page before shared memory is reused by the next page or final reduction.
+  } // L1 / for iteration_id: all pages end; each warp has accumulated all of its assigned reduction positions.
+
+  
+  // 4. Cross-warp reduction: reuse input shared memory; warps 1..7 store partial sums while warp 0 retains its own.
+  if (subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) { // Store partial sums: each thread writes its 4 FP32 accumulator elements.
+      s_acc[(subwarp_id - 1) * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + i] = _frag_c[i];
+    } // for i: this thread's partial-sum stores end.
+  }
+
+  __syncthreads(); // Wait for all partial-sum stores before warp 0 reads and adds them.
+
+  if (!subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < WARPS_PER_TILE_WIDTH - 1; i++) { // Reduction outer loop: visit the partial sums from each other warp.
+#pragma unroll
+      for (int j = 0; j < NUM_FRAG_C_ELEMENTS; j++) { // Reduction inner loop: add the 4 corresponding output elements for this lane.
+        _frag_c.elems[j] += s_acc[i * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + j];
+      } // for j: the 4 corresponding elements from one warp have been added.
+    } // for i: all other warp partial sums have been added.
+  } // if warp 0: holds the fully reduced output tile, with 4 elements per thread.
+
+
+  // 5. Reorder warp 0's MMA fragments into [sample, 16 output channels] for contiguous output stores.
+  __syncthreads();
+  if (!warp_id) {
+    auto c = _frag_c.elems;
+    auto groupID = lane_id >> 2;
+    auto threadID_in_group = lane_id % 4;
+    auto row = groupID;
+    auto col = (threadID_in_group * 2) + (0 & 0x1);
+
+    if constexpr (GROUP_SIZE == -1) {
+      // Per-channel scales do not vary along the reduction dimension, so apply them after summing all partial results.
+      c[0] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[1] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[2] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+      c[3] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+    }
+
+    // Reorder
+    s_acc[col * BETA1 + row] = c[0];
+    s_acc[(col + 1) * BETA1 + row] = c[1];
+    row = groupID + 8;
+    s_acc[col * BETA1 + row] = c[2];
+    s_acc[(col + 1) * BETA1 + row] = c[3];
+  }
+  __syncthreads();
+
+  for (u32 i = t_x; i < BETA1 * K; i += THREAD_COUNT) { // Output loop: cooperatively store the 16*K results.
+    // Apply the bitwidth-dependent scaling and convert to FP16/BF16; the global output sample stride is m.
+    static constexpr float SCALE = static_cast<float>(1 << (8 - BITS)); // NOLINT(*-use-auto)
+    y_fp16[m * (i / BETA1) + i % BETA1] = fp32_to_fp16<typename Weight_t::Scalar_t>(s_acc[i] * SCALE);
+  } // for i: output tile stores end.
+} // gptq_matryoshkaV2: end of the Tensor Core path.
+
 
 template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
 __global__ void gptq_matryoshka_simt(u32 m, u32 n,
@@ -957,6 +1347,10 @@ __global__ void gptq_matryoshka_simt(u32 m, u32 n,
     gptq_matryoshka_simt<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, K, PAGE_SIZE_FP32, Conv, W_t>                                                                                             \
         <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), 1, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>(                      \
             m, n, v0_lower_ptr, v0_higher_ptr, v1_ptr, v2_ptr, v3_lower_ptr, v3_higher_ptr, v4_lower_ptr, v4_higher_ptr, scales_ptr, reinterpret_cast<const Load_t *>(input), y_ptr);                  \
+  } else if (features._ & TC_V2_FLAG) { \
+    gptq_matryoshkaV2<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, K, PAGE_SIZE_FP32, Conv, W_t>                                                                                                  \
+        <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), k / 8, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>(                  \
+            m, n, v0_lower_ptr, v0_higher_ptr, v1_ptr, v2_ptr, v3_lower_ptr, v3_higher_ptr, v4_lower_ptr, v4_higher_ptr, scales_ptr, reinterpret_cast<const Load_t *>(input), y_ptr);                  \
   } else {                                                                                                                                                                                             \
     gptq_matryoshka<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, K, PAGE_SIZE_FP32, Conv, W_t>                                                                                                  \
         <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), k / 8, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>(                  \
@@ -1049,6 +1443,8 @@ int matmul_matgptq_host(
   const auto *v4_higher_ptr = _matgptq_weights + 7 * offset;
 
   constexpr int PAGE_SIZE_FP32 = 4096;
+  // Feature bit 2 selects V2; default V1 and the small-batch SIMT path are unchanged.
+  constexpr u32 TC_V2_FLAG = 1u << 2;
 
   auto F = [&] {
     constexpr int BLOCK_HEIGHT = 1;
