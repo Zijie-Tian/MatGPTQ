@@ -40,6 +40,50 @@ for A100, use an isolated SM80 build with unchanged kernel sources and record
 the architecture flags. Setting `TORCH_CUDA_ARCH_LIST` alone does not override
 the hardcoded upstream `-gencode` flag.
 
+## Opt-in Tensor Core V3
+
+V3 is a separate kernel selected by **bit 3** (`1 << 3`) of `feature_flag`.
+For an existing `MatGPTQLinear` instance, enable it without repacking:
+
+```python
+module.flag |= 1 << 3
+y = module(x)
+```
+
+V3 takes precedence over V2's bit 2 when both are set. V1, V2 and the default
+selection remain unchanged; batch sizes **1, 2 and 4** still use the SIMT path,
+including when the V3 bit is set. Keep the existing V2 supported/aligned shapes
+for the Tensor Core path (in particular, the batch dimension must be a multiple
+of 8); V3 does not add arbitrary-dimension tail support.
+
+The change is limited to a two-stage activation/group-scale pipeline that
+overlaps loading the next stage with current-stage computation. It does not
+change quantization, weight packing, the output tile, or add weight prefetching.
+
+## Opt-in Tensor Core V4 (C02)
+
+The validated C02 schedule is now the single `gptq_matryoshkaV4` implementation
+in `matgptq_cuda/csrc/matgptq_gemm.cu`; C02 is not a separate operator. Rebuild
+the extension from the current sources before enabling V4: an older installed
+binary may not implement its selector.
+
+Select V4 with **bit 4** (`1 << 4`) of `feature_flag`, without repacking:
+
+```python
+module.flag |= 1 << 4
+y = module(x)
+```
+
+V4 takes precedence over V3 and V2 when selector bits are combined. V1, V2, V3
+and the default selection remain unchanged; batch sizes **1, 2 and 4** still
+use the original SIMT path. V4 retains the existing supported/aligned shapes.
+
+V4 keeps the two activation/group-scale shared-memory buffers and adds
+current/next packed-weight registers. The C02 schedule issues next-weight loads
+after the current first dequantization/scale/LDSM fragment is ready and before
+the current four MMA instructions. Scaling arithmetic, accumulation order,
+weight packing and the output tile are unchanged.
+
 
 ## Running Tests
 
@@ -50,6 +94,41 @@ python test_matgptq_matmul.py
 ```
 
 This should validate the kernel for float16 and bfloat16, all supported bitwidths (2, 3, 4, 6, 8) for a variety of input dimensions.
+
+For V3, make a build of the current sources importable (use an isolated SM80
+build on A100), check occupancy on the explicitly selected GPU, then run from
+the repository root in the `matgptq` environment:
+
+```bash
+: "${GPU_UUID:?Set the selected physical GPU UUID}"
+: "${TEST_OUT:?Choose a new test directory under /mnt/raid/tzj}"
+CUDA_VISIBLE_DEVICES="$GPU_UUID" \
+  /mnt/raid/tzj/anaconda3/envs/matgptq/bin/python -B -m pytest \
+  inference_lib/test_matgptq_v3.py --import-mode=importlib -q \
+  -p no:cacheprovider --basetemp "$TEST_OUT/pytest"
+```
+
+These operator-only tests compare V3 with V2 and an independent FP64 reference,
+including pipeline boundaries, combined selector flags and unchanged small-batch
+SIMT behavior. Confirm the `gptq_matryoshkaV3` symbol separately with a profiler:
+numerical agreement alone cannot prove that the intended kernel was dispatched.
+
+For V4, use the rebuilt extension and the same GPU/environment precautions,
+then run from the repository root:
+
+```bash
+: "${GPU_UUID:?Set the selected physical GPU UUID}"
+: "${TEST_OUT:?Choose a new test directory under /mnt/raid/tzj}"
+CUDA_VISIBLE_DEVICES="$GPU_UUID" \
+  /mnt/raid/tzj/anaconda3/envs/matgptq/bin/python -B -m pytest \
+  inference_lib/test_matgptq_v4.py --import-mode=importlib -q \
+  -p no:cacheprovider --basetemp "$TEST_OUT/pytest-v4"
+```
+
+The V4 tests reuse the V3 reference/validation helpers, compare V4 with V3 and
+the independent FP64 reference, and cover pipeline tails, stage-specific
+fingerprints, combined selectors and unchanged small-batch SIMT behavior.
+Confirm the `gptq_matryoshkaV4` symbol separately when profiling.
 
 ## Running Benchmarks
 

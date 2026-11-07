@@ -1022,6 +1022,538 @@ __global__ void gptq_matryoshkaV2(u32 m, u32 n,
   } // for i: output tile stores end.
 } // gptq_matryoshkaV2: end of the Tensor Core path.
 
+// Opt-in V3: activation/group-scale ping-pong only; V2 math and output tile are unchanged.
+template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
+__global__ void gptq_matryoshkaV3(u32 m, u32 n,
+                                // Packed weight bit segments; each pointer already addresses its segment base.
+                                const u32 *__restrict__ v0_lower_ptr, const u32 *__restrict__ v0_higher_ptr, const u32 *__restrict__ v1_ptr, const u32 *__restrict__ v2_ptr,
+                                const u32 *__restrict__ v3_lower_ptr, const u32 *__restrict__ v3_higher_ptr, const u32 *__restrict__ v4_lower_ptr, const u32 *__restrict__ v4_higher_ptr,
+                                const typename Weight_t::Group_t *__restrict__ scales, const Load_t *__restrict__ x,
+                                // Output is stored as [sample, output channel].
+                                typename Weight_t::Scalar_t *__restrict__ y_fp16) {
+  extern __shared__ __align__(16) half2 s_x2[];
+
+  auto *s_x2_tc = reinterpret_cast<typename Weight_t::Group_t *>(s_x2);
+
+  static constexpr u32 WARP_SIZE = 32;
+  static constexpr int BETA1 = 16;
+  static constexpr u32 ROW_OFFSETS_SIZE = BLOCK_HEIGHT;
+  static constexpr int NUM_FRAG_C_ELEMENTS = 4;
+  static constexpr u32 WARP_COUNT = UPDIV(THREAD_COUNT, WARP_SIZE);
+
+  // Warps cover different reduction positions for the same output tile; their partial sums must be combined.
+  static constexpr u32 WARPS_PER_TILE_WIDTH = THREAD_COUNT / 32;
+
+  const u32 t_x = threadIdx.x;
+  const u32 thread_xy = t_x + (threadIdx.y * blockDim.x);
+  const u32 lane_id = t_x & 0x1f;
+  const u32 tile_row_id = blockIdx.x * BLOCK_HEIGHT + threadIdx.y;
+  // Each aligned 16xn weight tile occupies (n/64)*32 = n/2 u32 entries in each v* segment.
+  // Add the thread index to locate its first packed record; the offset counts u32 elements, not bytes.
+  const u32 weights_offset0 = tile_row_id * n / 2 + thread_xy;
+  const u32 subwarp_id = t_x / WARP_SIZE;
+  const u32 warp_id = thread_xy / WARP_SIZE;
+
+  y_fp16 += blockIdx.y * m * K + tile_row_id * BETA1;
+  // Create an alias only; s_acc receives partial sums after computation over all input pages finishes.
+  auto s_acc = reinterpret_cast<float *>(s_x2_tc) + threadIdx.y * WARPS_PER_TILE_WIDTH * WARP_SIZE * NUM_FRAG_C_ELEMENTS;
+  // x advances in 128-bit Load_t units, each containing 8 FP16/BF16 input elements.
+  x += blockIdx.y * n * K / 8 + warp_id * (n / 8) + lane_id;
+  auto s_b_ptr_base = s_x2_tc + (4 * subwarp_id) * BETA1 * K / 2 + 4 * lane_id;
+
+  // Each thread has its own pointer values; += moves its read position without changing weight data.
+  // const qualifies the pointee. The same index selects corresponding weight bits in all enabled v* segments.
+  v0_lower_ptr += weights_offset0;
+  v0_higher_ptr += weights_offset0;
+
+  if constexpr (BITS >= 3) {
+    v1_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 4) {
+    v2_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 6) {
+    v3_lower_ptr += weights_offset0;
+    v3_higher_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 8) {
+    v4_lower_ptr += weights_offset0;
+    v4_higher_ptr += weights_offset0;
+  }
+
+  // Two half-pages retain V2's total activation/scales shared-memory footprint.
+  // Each stage is one original compute round: 512 reduction channels, 4 MMA/warp.
+  static_assert(K == TC_K && BLOCK_HEIGHT == 1 && THREAD_COUNT == 256);
+  static constexpr u32 STAGE_SIZE_FP32 = PAGE_SIZE_FP32 / 2;
+  static constexpr u32 STAGE_CHANNELS = 2 * STAGE_SIZE_FP32 / TC_K;
+  static_assert(STAGE_CHANNELS == WARP_COUNT * 64);
+  static constexpr u32 STAGE_SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : (STAGE_CHANNELS / GROUP_SIZE) * 8;
+  static constexpr u32 SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : 2 * STAGE_SCALE_COUNT_32;
+  __shared__ __align__(16) typename Weight_t::Group_t s_scales[SCALE_COUNT_32];
+  auto *s_scales_fp16 = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales);
+
+  typename Weight_t::FragA _frag_a;
+  typename Weight_t::FragB _frag_b;
+  FragC<> _frag_c;
+#pragma unroll
+  for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) {
+    _frag_c[i] = 0.0f;
+  }
+
+  if constexpr (GROUP_SIZE == -1) {
+    scales += tile_row_id * 8;
+    if (thread_xy < 8) s_scales[thread_xy] = scales[thread_xy];
+  } else {
+    scales += tile_row_id * 8 * (n / GROUP_SIZE);
+  }
+
+  // Keep the existing ca copy policy; the memory clobber describes these hidden
+  // writes to the compiler. V1/V2's helpers and their generated code are untouched.
+  auto copy128 = [](Load_t *dst, const Load_t *src) {
+    const u32 smem = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem), "l"(src) : "memory");
+  };
+  auto load_stage = [&](u32 stage, u32 slot) {
+    const u32 valid_channels = min(STAGE_CHANNELS, n - stage * STAGE_CHANNELS);
+    auto *dst = reinterpret_cast<Load_t *>(s_x2_tc + slot * STAGE_SIZE_FP32);
+    const u32 logical = lane_id * TC_K + warp_id;
+    dst += logical ^ ((logical >> 3) & 7u);
+    const auto *src = x + stage * (STAGE_CHANNELS / 8);
+#pragma unroll
+    for (int rep = 0; rep < 2; rep++) {
+      // Every producer warp copies a sample, even when that warp has no tail MMA.
+      if (lane_id * 8 + rep * WARP_SIZE * 8 < valid_channels) {
+        copy128(dst + rep * THREAD_COUNT, src + rep * WARP_SIZE);
+      }
+    }
+    if constexpr (GROUP_SIZE != -1) {
+      const u32 scale_copies = (valid_channels / GROUP_SIZE) * 2;
+      if (thread_xy < scale_copies) {
+        copy128(reinterpret_cast<Load_t *>(s_scales + slot * STAGE_SCALE_COUNT_32) + thread_xy,
+                reinterpret_cast<const Load_t *>(scales) + stage * (STAGE_SCALE_COUNT_32 / 4) + thread_xy);
+      }
+    }
+    // Exactly one commit per stage, including threads with no valid copies.
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  const u32 stage_count = UPDIV(n, STAGE_CHANNELS);
+  load_stage(0, 0);
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  __syncthreads(); // Stage 0 and any per-channel scales are ready for all warps.
+
+  for (u32 stage = 0; stage < stage_count; stage++) {
+    const u32 slot = stage & 1u;
+    if (stage + 1 < stage_count) load_stage(stage + 1, slot ^ 1u);
+
+    const u32 valid_channels = min(STAGE_CHANNELS, n - stage * STAGE_CHANNELS);
+    auto *stage_x2 = s_x2_tc + slot * STAGE_SIZE_FP32;
+    auto *stage_x_128 = reinterpret_cast<Load_t *>(stage_x2);
+    auto *s_b_ptr = s_b_ptr_base + slot * STAGE_SIZE_FP32;
+    typename Weight_t::Scalar_t *s_scales_fp16_lower_ptr = nullptr, *s_scales_fp16_higher_ptr = nullptr;
+    if constexpr (GROUP_SIZE != -1) {
+      auto *stage_scales = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales + slot * STAGE_SCALE_COUNT_32);
+      if constexpr (GROUP_SIZE < 128) {
+        s_scales_fp16_lower_ptr = stage_scales + warp_id * 16 * 2 + lane_id / 4;
+        s_scales_fp16_higher_ptr = s_scales_fp16_lower_ptr + 8;
+      } else {
+        s_scales_fp16_lower_ptr = stage_scales + (warp_id / 2) * 16 + lane_id / 4;
+        s_scales_fp16_higher_ptr = s_scales_fp16_lower_ptr + 8;
+      }
+    }
+    u32 v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher;
+    if (warp_id * 64 < valid_channels) {
+      // Read one record per bit segment; together they encode this thread's 32 weights for the next 4 MMA instructions.
+      // Advance by THREAD_COUNT to the next round's record; these weight pointers are not reset between pages.
+      v0_lower = *v0_lower_ptr;
+      v0_higher = *v0_higher_ptr;
+      v0_lower_ptr += THREAD_COUNT;
+      v0_higher_ptr += THREAD_COUNT;
+
+      if constexpr (BITS >= 3) {
+        v1 = *v1_ptr;
+        v1_ptr += THREAD_COUNT;
+      }
+
+      if constexpr (BITS >= 4) {
+        v2 = *v2_ptr;
+        v2_ptr += THREAD_COUNT;
+      }
+
+      if constexpr (BITS >= 6) {
+        v3_lower = *v3_lower_ptr;
+        v3_higher = *v3_higher_ptr;
+        v3_lower_ptr += THREAD_COUNT;
+        v3_higher_ptr += THREAD_COUNT;
+      }
+
+      if constexpr (BITS >= 8) {
+        v4_lower = *v4_lower_ptr;
+        v4_higher = *v4_higher_ptr;
+        v4_lower_ptr += THREAD_COUNT;
+        v4_higher_ptr += THREAD_COUNT;
+      }
+
+#pragma unroll
+      for (int j = 0; j < 4; j++) { // L3: 4 MMA instructions, advancing by 16 along n each time to cover 64 input channels.
+        const auto SIXTEEN = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>(16.f));
+        const auto MINUS = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>((1 << (BITS - 1))));
+        // Decode 8 weights per thread (4 half2/bfloat162 values); 32 threads collectively supply a 16x16 A tile.
+        _frag_a = convert<Conv_t, BITS, Weight_t::Group_t, Weight_t::Group_t>(j, v0_lower, v0_higher, v1, v2, v3_lower, v3_higher, v4_lower, v4_higher, SIXTEEN, MINUS);
+
+        // Apply group scales before MMA; defer per-channel scaling (GROUP_SIZE=-1) until after the final reduction.
+        if constexpr (GROUP_SIZE != -1) {
+          if constexpr (GROUP_SIZE < 128) {
+            _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+          } else {
+            _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+            _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+            _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+            _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+          }
+        }
+
+        // Swizzle the complete logical address, relative to the activation buffer.
+        const u32 s_b_128_offset = static_cast<u32>((s_b_ptr - stage_x2 + j * K * 16 / 2) / 4);
+        __ldsm2(_frag_b, stage_x_128 + (s_b_128_offset ^ ((s_b_128_offset >> 3) & 7u)));
+        // C <- A*B + C: accumulate into the same _frag_c across j and every pipeline stage.
+        mma(_frag_a, _frag_b, _frag_c);
+      } // L3 / for j: this warp's 4 MMA instructions end; _frag_c retains its accumulated partial sum.
+
+    } // Participating warps preserve the original sliced-K/MMA order.
+    // Wait only after current-stage computation. The CTA barrier both publishes
+    // next-stage data and prevents any warp overwriting a still-consumed slot.
+    // Keep this drain on the final iteration before s_acc aliases the buffers.
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    __syncthreads();
+  }
+
+  // 4. Cross-warp reduction: reuse input shared memory; warps 1..7 store partial sums while warp 0 retains its own.
+  if (subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) { // Store partial sums: each thread writes its 4 FP32 accumulator elements.
+      s_acc[(subwarp_id - 1) * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + i] = _frag_c[i];
+    } // for i: this thread's partial-sum stores end.
+  }
+
+  __syncthreads(); // Wait for all partial-sum stores before warp 0 reads and adds them.
+
+  if (!subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < WARPS_PER_TILE_WIDTH - 1; i++) { // Reduction outer loop: visit the partial sums from each other warp.
+#pragma unroll
+      for (int j = 0; j < NUM_FRAG_C_ELEMENTS; j++) { // Reduction inner loop: add the 4 corresponding output elements for this lane.
+        _frag_c.elems[j] += s_acc[i * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + j];
+      } // for j: the 4 corresponding elements from one warp have been added.
+    } // for i: all other warp partial sums have been added.
+  } // if warp 0: holds the fully reduced output tile, with 4 elements per thread.
+
+
+  // 5. Reorder warp 0's MMA fragments into [sample, 16 output channels] for contiguous output stores.
+  __syncthreads();
+  if (!warp_id) {
+    auto c = _frag_c.elems;
+    auto groupID = lane_id >> 2;
+    auto threadID_in_group = lane_id % 4;
+    auto row = groupID;
+    auto col = (threadID_in_group * 2) + (0 & 0x1);
+
+    if constexpr (GROUP_SIZE == -1) {
+      // Per-channel scales do not vary along the reduction dimension, so apply them after summing all partial results.
+      c[0] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[1] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[2] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+      c[3] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+    }
+
+    // Reorder
+    s_acc[col * BETA1 + row] = c[0];
+    s_acc[(col + 1) * BETA1 + row] = c[1];
+    row = groupID + 8;
+    s_acc[col * BETA1 + row] = c[2];
+    s_acc[(col + 1) * BETA1 + row] = c[3];
+  }
+  __syncthreads();
+
+  for (u32 i = t_x; i < BETA1 * K; i += THREAD_COUNT) { // Output loop: cooperatively store the 16*K results.
+    // Apply the bitwidth-dependent scaling and convert to FP16/BF16; the global output sample stride is m.
+    static constexpr float SCALE = static_cast<float>(1 << (8 - BITS)); // NOLINT(*-use-auto)
+    y_fp16[m * (i / BETA1) + i % BETA1] = fp32_to_fp16<typename Weight_t::Scalar_t>(s_acc[i] * SCALE);
+  } // for i: output tile stores end.
+} // gptq_matryoshkaV3: end of the Tensor Core path.
+
+
+// V4: validated C02 schedule; next packed weights overlap the current four MMA.
+template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
+__global__ void gptq_matryoshkaV4(u32 m, u32 n,
+                                // Packed weight bit segments; each pointer already addresses its segment base.
+                                const u32 *__restrict__ v0_lower_ptr, const u32 *__restrict__ v0_higher_ptr, const u32 *__restrict__ v1_ptr, const u32 *__restrict__ v2_ptr,
+                                const u32 *__restrict__ v3_lower_ptr, const u32 *__restrict__ v3_higher_ptr, const u32 *__restrict__ v4_lower_ptr, const u32 *__restrict__ v4_higher_ptr,
+                                const typename Weight_t::Group_t *__restrict__ scales, const Load_t *__restrict__ x,
+                                // Output is stored as [sample, output channel].
+                                typename Weight_t::Scalar_t *__restrict__ y_fp16) {
+  extern __shared__ __align__(16) half2 s_x2[];
+
+  auto *s_x2_tc = reinterpret_cast<typename Weight_t::Group_t *>(s_x2);
+
+  static constexpr u32 WARP_SIZE = 32;
+  static constexpr int BETA1 = 16;
+  static constexpr u32 ROW_OFFSETS_SIZE = BLOCK_HEIGHT;
+  static constexpr int NUM_FRAG_C_ELEMENTS = 4;
+  static constexpr u32 WARP_COUNT = UPDIV(THREAD_COUNT, WARP_SIZE);
+
+  // Warps cover different reduction positions for the same output tile; their partial sums must be combined.
+  static constexpr u32 WARPS_PER_TILE_WIDTH = THREAD_COUNT / 32;
+
+  const u32 t_x = threadIdx.x;
+  const u32 thread_xy = t_x + (threadIdx.y * blockDim.x);
+  const u32 lane_id = t_x & 0x1f;
+  const u32 tile_row_id = blockIdx.x * BLOCK_HEIGHT + threadIdx.y;
+  // Each aligned 16xn weight tile occupies (n/64)*32 = n/2 u32 entries in each v* segment.
+  // Add the thread index to locate its first packed record; the offset counts u32 elements, not bytes.
+  const u32 weights_offset0 = tile_row_id * n / 2 + thread_xy;
+  const u32 subwarp_id = t_x / WARP_SIZE;
+  const u32 warp_id = thread_xy / WARP_SIZE;
+
+  y_fp16 += blockIdx.y * m * K + tile_row_id * BETA1;
+  // Create an alias only; s_acc receives partial sums after computation over all input pages finishes.
+  auto s_acc = reinterpret_cast<float *>(s_x2_tc) + threadIdx.y * WARPS_PER_TILE_WIDTH * WARP_SIZE * NUM_FRAG_C_ELEMENTS;
+  // x advances in 128-bit Load_t units, each containing 8 FP16/BF16 input elements.
+  x += blockIdx.y * n * K / 8 + warp_id * (n / 8) + lane_id;
+  auto s_b_ptr_base = s_x2_tc + (4 * subwarp_id) * BETA1 * K / 2 + 4 * lane_id;
+
+  // Each thread has its own pointer values; += moves its read position without changing weight data.
+  // const qualifies the pointee. The same index selects corresponding weight bits in all enabled v* segments.
+  v0_lower_ptr += weights_offset0;
+  v0_higher_ptr += weights_offset0;
+
+  if constexpr (BITS >= 3) {
+    v1_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 4) {
+    v2_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 6) {
+    v3_lower_ptr += weights_offset0;
+    v3_higher_ptr += weights_offset0;
+  }
+
+  if constexpr (BITS >= 8) {
+    v4_lower_ptr += weights_offset0;
+    v4_higher_ptr += weights_offset0;
+  }
+
+  // Two half-pages retain V2's total activation/scales shared-memory footprint.
+  // Each stage is one original compute round: 512 reduction channels, 4 MMA/warp.
+  static_assert(K == TC_K && BLOCK_HEIGHT == 1 && THREAD_COUNT == 256);
+  static constexpr u32 STAGE_SIZE_FP32 = PAGE_SIZE_FP32 / 2;
+  static constexpr u32 STAGE_CHANNELS = 2 * STAGE_SIZE_FP32 / TC_K;
+  static_assert(STAGE_CHANNELS == WARP_COUNT * 64);
+  static constexpr u32 STAGE_SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : (STAGE_CHANNELS / GROUP_SIZE) * 8;
+  static constexpr u32 SCALE_COUNT_32 = (GROUP_SIZE == -1) ? 8 : 2 * STAGE_SCALE_COUNT_32;
+  __shared__ __align__(16) typename Weight_t::Group_t s_scales[SCALE_COUNT_32];
+  auto *s_scales_fp16 = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales);
+
+  typename Weight_t::FragA _frag_a;
+  typename Weight_t::FragB _frag_b;
+  FragC<> _frag_c;
+#pragma unroll
+  for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) {
+    _frag_c[i] = 0.0f;
+  }
+
+  if constexpr (GROUP_SIZE == -1) {
+    scales += tile_row_id * 8;
+    if (thread_xy < 8) s_scales[thread_xy] = scales[thread_xy];
+  } else {
+    scales += tile_row_id * 8 * (n / GROUP_SIZE);
+  }
+
+  // Keep the existing ca copy policy; the memory clobber describes these hidden
+  // writes to the compiler. V1/V2's helpers and their generated code are untouched.
+  auto copy128 = [](Load_t *dst, const Load_t *src) {
+    const u32 smem = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem), "l"(src) : "memory");
+  };
+  auto load_stage = [&](u32 stage, u32 slot) {
+    const u32 valid_channels = min(STAGE_CHANNELS, n - stage * STAGE_CHANNELS);
+    auto *dst = reinterpret_cast<Load_t *>(s_x2_tc + slot * STAGE_SIZE_FP32);
+    const u32 logical = lane_id * TC_K + warp_id;
+    dst += logical ^ ((logical >> 3) & 7u);
+    const auto *src = x + stage * (STAGE_CHANNELS / 8);
+#pragma unroll
+    for (int rep = 0; rep < 2; rep++) {
+      // Every producer warp copies a sample, even when that warp has no tail MMA.
+      if (lane_id * 8 + rep * WARP_SIZE * 8 < valid_channels) {
+        copy128(dst + rep * THREAD_COUNT, src + rep * WARP_SIZE);
+      }
+    }
+    if constexpr (GROUP_SIZE != -1) {
+      const u32 scale_copies = (valid_channels / GROUP_SIZE) * 2;
+      if (thread_xy < scale_copies) {
+        copy128(reinterpret_cast<Load_t *>(s_scales + slot * STAGE_SCALE_COUNT_32) + thread_xy,
+                reinterpret_cast<const Load_t *>(scales) + stage * (STAGE_SCALE_COUNT_32 / 4) + thread_xy);
+      }
+    }
+    // Exactly one commit per stage, including threads with no valid copies.
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  const u32 stage_count = UPDIV(n, STAGE_CHANNELS);
+  // Plan C: thread-private raw packed records, not dequantized fragments.
+  // Fixed scalar fields are intended to remain registers after inlining/SRA.
+  struct PackedWeights {
+    u32 v0_lower = 0, v0_higher = 0, v1 = 0, v2 = 0;
+    u32 v3_lower = 0, v3_higher = 0, v4_lower = 0, v4_higher = 0;
+  };
+  auto load_weights = [&](u32 weight_stage) {
+    PackedWeights weights;
+    // Guard before any remaining-length subtraction or future address formation.
+    if (weight_stage >= stage_count) return weights;
+    const u32 valid = min(STAGE_CHANNELS, n - weight_stage * STAGE_CHANNELS);
+    if (warp_id * 64 >= valid) return weights;
+    const u32 record = weight_stage * THREAD_COUNT;
+    weights.v0_lower = v0_lower_ptr[record];
+    weights.v0_higher = v0_higher_ptr[record];
+    if constexpr (BITS >= 3) weights.v1 = v1_ptr[record];
+    if constexpr (BITS >= 4) weights.v2 = v2_ptr[record];
+    if constexpr (BITS >= 6) {
+      weights.v3_lower = v3_lower_ptr[record];
+      weights.v3_higher = v3_higher_ptr[record];
+    }
+    if constexpr (BITS >= 8) {
+      weights.v4_lower = v4_lower_ptr[record];
+      weights.v4_higher = v4_higher_ptr[record];
+    }
+    return weights;
+  };
+  PackedWeights current = load_weights(0);
+  load_stage(0, 0);
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  __syncthreads(); // Stage 0 and any per-channel scales are ready for all warps.
+
+  for (u32 stage = 0; stage < stage_count; stage++) {
+    const u32 slot = stage & 1u;
+    // Prefetch only after the first current fragment has consumed old load dependencies.
+    PackedWeights next;
+    if (stage + 1 < stage_count) load_stage(stage + 1, slot ^ 1u);
+
+    const u32 valid_channels = min(STAGE_CHANNELS, n - stage * STAGE_CHANNELS);
+    auto *stage_x2 = s_x2_tc + slot * STAGE_SIZE_FP32;
+    auto *stage_x_128 = reinterpret_cast<Load_t *>(stage_x2);
+    auto *s_b_ptr = s_b_ptr_base + slot * STAGE_SIZE_FP32;
+    typename Weight_t::Scalar_t *s_scales_fp16_lower_ptr = nullptr, *s_scales_fp16_higher_ptr = nullptr;
+    if constexpr (GROUP_SIZE != -1) {
+      auto *stage_scales = reinterpret_cast<typename Weight_t::Scalar_t *>(s_scales + slot * STAGE_SCALE_COUNT_32);
+      if constexpr (GROUP_SIZE < 128) {
+        s_scales_fp16_lower_ptr = stage_scales + warp_id * 16 * 2 + lane_id / 4;
+        s_scales_fp16_higher_ptr = s_scales_fp16_lower_ptr + 8;
+      } else {
+        s_scales_fp16_lower_ptr = stage_scales + (warp_id / 2) * 16 + lane_id / 4;
+        s_scales_fp16_higher_ptr = s_scales_fp16_lower_ptr + 8;
+      }
+    }
+    if (warp_id * 64 < valid_channels) {
+#pragma unroll
+      for (int j = 0; j < 4; j++) { // L3: 4 MMA instructions, advancing by 16 along n each time to cover 64 input channels.
+        const auto SIXTEEN = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>(16.f));
+        const auto MINUS = fp16_to_fp162<Weight_t::Scalar_t>(fp32_to_fp16<Weight_t::Scalar_t>((1 << (BITS - 1))));
+        // Decode 8 weights per thread (4 half2/bfloat162 values); 32 threads collectively supply a 16x16 A tile.
+        _frag_a = convert<Conv_t, BITS, Weight_t::Group_t, Weight_t::Group_t>(j, current.v0_lower, current.v0_higher, current.v1, current.v2, current.v3_lower, current.v3_higher, current.v4_lower, current.v4_higher, SIXTEEN, MINUS);
+
+        // Apply group scales before MMA; defer per-channel scaling (GROUP_SIZE=-1) until after the final reduction.
+        if constexpr (GROUP_SIZE != -1) {
+          if constexpr (GROUP_SIZE < 128) {
+            _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*(s_scales_fp16_lower_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+            _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*(s_scales_fp16_higher_ptr + (j / (128 / (GROUP_SIZE * 2))) * 16)));
+          } else {
+            _frag_a.elems[0] = __hmul2(_frag_a.elems[0], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+            _frag_a.elems[2] = __hmul2(_frag_a.elems[2], fp16_to_fp162(*s_scales_fp16_lower_ptr));
+            _frag_a.elems[1] = __hmul2(_frag_a.elems[1], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+            _frag_a.elems[3] = __hmul2(_frag_a.elems[3], fp16_to_fp162(*s_scales_fp16_higher_ptr));
+          }
+        }
+
+        // Swizzle the complete logical address, relative to the activation buffer.
+        const u32 s_b_128_offset = static_cast<u32>((s_b_ptr - stage_x2 + j * K * 16 / 2) / 4);
+        __ldsm2(_frag_b, stage_x_128 + (s_b_128_offset ^ ((s_b_128_offset >> 3) & 7u)));
+        if (j == 0) next = load_weights(stage + 1);
+        // C <- A*B + C: accumulate into the same _frag_c across j and every pipeline stage.
+        mma(_frag_a, _frag_b, _frag_c);
+      } // L3 / for j: this warp's 4 MMA instructions end; _frag_c retains its accumulated partial sum.
+
+    } // Participating warps preserve the original sliced-K/MMA order.
+    // Wait only after current-stage computation. The CTA barrier both publishes
+    // next-stage data and prevents any warp overwriting a still-consumed slot.
+    // Keep this drain on the final iteration before s_acc aliases the buffers.
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    __syncthreads();
+    current = next; // Promote only after current weights are no longer consumed.
+  }
+
+  // 4. Cross-warp reduction: reuse input shared memory; warps 1..7 store partial sums while warp 0 retains its own.
+  if (subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < NUM_FRAG_C_ELEMENTS; i++) { // Store partial sums: each thread writes its 4 FP32 accumulator elements.
+      s_acc[(subwarp_id - 1) * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + i] = _frag_c[i];
+    } // for i: this thread's partial-sum stores end.
+  }
+
+  __syncthreads(); // Wait for all partial-sum stores before warp 0 reads and adds them.
+
+  if (!subwarp_id) {
+#pragma unroll
+    for (int i = 0; i < WARPS_PER_TILE_WIDTH - 1; i++) { // Reduction outer loop: visit the partial sums from each other warp.
+#pragma unroll
+      for (int j = 0; j < NUM_FRAG_C_ELEMENTS; j++) { // Reduction inner loop: add the 4 corresponding output elements for this lane.
+        _frag_c.elems[j] += s_acc[i * NUM_FRAG_C_ELEMENTS * WARP_SIZE + lane_id * NUM_FRAG_C_ELEMENTS + j];
+      } // for j: the 4 corresponding elements from one warp have been added.
+    } // for i: all other warp partial sums have been added.
+  } // if warp 0: holds the fully reduced output tile, with 4 elements per thread.
+
+
+  // 5. Reorder warp 0's MMA fragments into [sample, 16 output channels] for contiguous output stores.
+  __syncthreads();
+  if (!warp_id) {
+    auto c = _frag_c.elems;
+    auto groupID = lane_id >> 2;
+    auto threadID_in_group = lane_id % 4;
+    auto row = groupID;
+    auto col = (threadID_in_group * 2) + (0 & 0x1);
+
+    if constexpr (GROUP_SIZE == -1) {
+      // Per-channel scales do not vary along the reduction dimension, so apply them after summing all partial results.
+      c[0] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[1] *= fp16_to_float(s_scales_fp16[lane_id / 4]);
+      c[2] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+      c[3] *= fp16_to_float(s_scales_fp16[lane_id / 4 + 8]);
+    }
+
+    // Reorder
+    s_acc[col * BETA1 + row] = c[0];
+    s_acc[(col + 1) * BETA1 + row] = c[1];
+    row = groupID + 8;
+    s_acc[col * BETA1 + row] = c[2];
+    s_acc[(col + 1) * BETA1 + row] = c[3];
+  }
+  __syncthreads();
+
+  for (u32 i = t_x; i < BETA1 * K; i += THREAD_COUNT) { // Output loop: cooperatively store the 16*K results.
+    // Apply the bitwidth-dependent scaling and convert to FP16/BF16; the global output sample stride is m.
+    static constexpr float SCALE = static_cast<float>(1 << (8 - BITS)); // NOLINT(*-use-auto)
+    y_fp16[m * (i / BETA1) + i % BETA1] = fp32_to_fp16<typename Weight_t::Scalar_t>(s_acc[i] * SCALE);
+  } // for i: output tile stores end.
+} // gptq_matryoshkaV4: end of the Tensor Core path.
 
 template <int BITS, int THREAD_COUNT, int GROUP_SIZE, int BLOCK_HEIGHT, int BLOCK_WIDTH, int K, int PAGE_SIZE_FP32, class Conv_t, class Weight_t>
 __global__ void gptq_matryoshka_simt(u32 m, u32 n,
@@ -1347,6 +1879,14 @@ __global__ void gptq_matryoshka_simt(u32 m, u32 n,
     gptq_matryoshka_simt<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, K, PAGE_SIZE_FP32, Conv, W_t>                                                                                             \
         <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), 1, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>(                      \
             m, n, v0_lower_ptr, v0_higher_ptr, v1_ptr, v2_ptr, v3_lower_ptr, v3_higher_ptr, v4_lower_ptr, v4_higher_ptr, scales_ptr, reinterpret_cast<const Load_t *>(input), y_ptr);                  \
+  } else if (features._ & TC_V4_FLAG) { \
+    gptq_matryoshkaV4<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, TC_K, PAGE_SIZE_FP32, Conv, W_t> \
+        <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), k / 8, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>( \
+            m, n, v0_lower_ptr, v0_higher_ptr, v1_ptr, v2_ptr, v3_lower_ptr, v3_higher_ptr, v4_lower_ptr, v4_higher_ptr, scales_ptr, reinterpret_cast<const Load_t *>(input), y_ptr); \
+  } else if (features._ & TC_V3_FLAG) { \
+    gptq_matryoshkaV3<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, TC_K, PAGE_SIZE_FP32, Conv, W_t> \
+        <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), k / 8, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>( \
+            m, n, v0_lower_ptr, v0_higher_ptr, v1_ptr, v2_ptr, v3_lower_ptr, v3_higher_ptr, v4_lower_ptr, v4_higher_ptr, scales_ptr, reinterpret_cast<const Load_t *>(input), y_ptr); \
   } else if (features._ & TC_V2_FLAG) { \
     gptq_matryoshkaV2<BITS, BLOCK_WIDTH * 16, GROUP_SIZE, 1, BLOCK_WIDTH, K, PAGE_SIZE_FP32, Conv, W_t>                                                                                                  \
         <<<dim3(updiv(m, 16 * BLOCK_HEIGHT), k / 8, 1), dim3(__min(updiv(n, 16), BLOCK_WIDTH) * 16, __min(updiv(m, 16), BLOCK_HEIGHT), 1), PAGE_SIZE_FP32 * sizeof(float), stream>>>(                  \
@@ -1443,8 +1983,10 @@ int matmul_matgptq_host(
   const auto *v4_higher_ptr = _matgptq_weights + 7 * offset;
 
   constexpr int PAGE_SIZE_FP32 = 4096;
-  // Feature bit 2 selects V2; default V1 and the small-batch SIMT path are unchanged.
+  // Feature bits 2/3/4 select V2/V3/V4; default V1 and small-batch SIMT are unchanged.
   constexpr u32 TC_V2_FLAG = 1u << 2;
+  constexpr u32 TC_V3_FLAG = 1u << 3; // Opt-in pipeline; takes precedence over V2.
+  constexpr u32 TC_V4_FLAG = 1u << 4; // C02 weight pipeline; takes precedence over V3/V2.
 
   auto F = [&] {
     constexpr int BLOCK_HEIGHT = 1;
