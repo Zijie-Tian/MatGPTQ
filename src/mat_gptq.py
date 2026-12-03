@@ -39,7 +39,11 @@ class MatGPTQ:
         # MatGPTQ hyperparameters
         self.master_bitwidth = max(bitwidth_options)
         self.bitwidth_options = bitwidth_options
-        self.bitwidth_weights = bitwidth_weights
+        # 底层 quant_utils_matgpqt.quantize 按 dict 查询每个位宽的权重；若传入 list 则自动转 dict
+        if isinstance(bitwidth_weights, dict):
+            self.bitwidth_weights = bitwidth_weights
+        else:
+            self.bitwidth_weights = {b: w for b, w in zip(bitwidth_options, bitwidth_weights)}
         self.rel_damp = rel_damp
         self.block_size = block_size or self.d_col
         self.act_order = act_order
@@ -72,6 +76,9 @@ class MatGPTQ:
         Args:
             input: batch of layer inputs
         """
+        # MoE 路由下，某些 expert 在当前 batch 可能分到 0 个 token；直接跳过避免 0/(0+0) 除零
+        if input is None or input.numel() == 0:
+            return
         # get batch size
         batch_size = input.shape[0]
         # init hessian
@@ -112,13 +119,24 @@ class MatGPTQ:
         """
         Preparatory step with hessian regularization and weight reshaping.
         """
+        # 刷新当前权重所在设备（配合 layer offload 在 CPU/GPU 间搬运）
+        self.W_device = self.W.device
+
         # 1) Hessian preparation
-        assert (
-            self.H is not None
-        ), "One has to process at least one sample of calibration data to run pruning"
+        # MoE 场景下冷门 expert 可能在当前 rank 收到 0 个 token：
+        # 先补全零矩阵再做跨卡 all_reduce（避免多卡死锁，也不污染其他 rank 的有效 Hessian）
+        if self.H is None:
+            self.H = torch.zeros((self.d_col, self.d_col), device=self.W_device, dtype=torch.float32)
+        elif self.H.device != self.W_device:
+            self.H = self.H.to(self.W_device)
         # synchronize Hessians
         if dist_utils.is_dist_available_and_initialized():
             dist.all_reduce(self.H, op=dist.ReduceOp.AVG)
+        # 若所有 rank 合计依然 0 命中，则用单位阵 I 兜底（数学上等价于无 Hessian 的 Matryoshka RTN）
+        if torch.diag(self.H).sum() == 0:
+            if self.verbose:
+                dist_utils.print_on_main("[MatGPTQ] Cold expert received 0 calibration tokens; falling back to identity Hessian (RTN).")
+            self.H = torch.eye(self.d_col, device=self.W_device, dtype=torch.float32)
         # get ids of pruned channels
         pruned_ids = torch.diag(self.H) == 0
         self.H[pruned_ids, pruned_ids] = 1

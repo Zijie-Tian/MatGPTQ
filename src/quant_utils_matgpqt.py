@@ -218,7 +218,8 @@ class FakeMatryoshkaLinear(nn.Module):
     def forward(self, input: torch.Tensor):
         if self.perm is not None:
             input = input[..., self.perm]
-        # get weight without outliers
-        weight = self.get_weight()
-        out = F.linear(input, weight, self.bias)
+        # get weight without outliers (cast to input.dtype so fp16/bf16 forward never mismatches)
+        weight = self.get_weight().to(input.dtype)
+        bias = self.bias.to(input.dtype) if self.bias is not None else None
+        out = F.linear(input, weight, bias)
         return out
