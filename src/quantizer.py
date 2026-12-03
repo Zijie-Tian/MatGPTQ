@@ -228,8 +228,7 @@ class Quantizer:
 
         return qlayer
 
-    def _quant_group_mat_gptq(self, handle_name: str, handle: MatGPTQ):
-        qweight, scales, zeros, perm = handle.quantize()
+    def _save_and_replace_mat_gptq(self, handle_name: str, handle: MatGPTQ, qweight, scales, zeros, perm):
         qlayer = FakeMatryoshkaLinear(
             qweight,
             scales,
@@ -252,36 +251,82 @@ class Quantizer:
                 },
                 os.path.join(self.save_dir, handle_name, "data.pt"),
             )
-        return qlayer
+
+        parent_name, child_name = handle_name.rsplit(".", 1)
+        parent_module = self.model.get_submodule(parent_name)
+        setattr(parent_module, child_name, qlayer)
+        handle.reset()
 
     def _quant_and_replace_one(self, handle_name: str, handle: Union[MatGPTQ, GPTQ]):
         if self.verbose:
             dist_utils.print_on_main(f"Quantizing {handle_name}")
         if isinstance(handle, GPTQ):
             qlayer = self._quant_group_gptq(handle_name, handle)
+            parent_name, child_name = handle_name.rsplit(".", 1)
+            parent_module = self.model.get_submodule(parent_name)
+            setattr(parent_module, child_name, qlayer)
+            handle.reset()
         elif isinstance(handle, MatGPTQ):
-            qlayer = self._quant_group_mat_gptq(handle_name, handle)
+            qweight, scales, zeros, perm = handle.quantize()
+            self._save_and_replace_mat_gptq(handle_name, handle, qweight, scales, zeros, perm)
         else:
             raise TypeError(f"Unsupported quantization handle: {type(handle)}")
 
-        # Replace original layer by quantized layer with given bitwidth
-        parent_name, child_name = handle_name.rsplit(".", 1)
-        parent_module = self.model.get_submodule(parent_name)
-        setattr(parent_module, child_name, qlayer)
-        handle.reset()
+    def _quant_batch_mat_gptq(self, pairs: List[tuple], chunk_size: int = 32):
+        """将同形状的 MatGPTQ 句柄按 chunk_size 分批量化并落盘，兼顾百倍提速与显存安全。"""
+        for start in range(0, len(pairs), chunk_size):
+            chunk = pairs[start : start + chunk_size]
+            names = [n for n, _ in chunk]
+            hs = [h for _, h in chunk]
+            if self.verbose:
+                dist_utils.print_on_main(f"Quantizing batch ({len(hs)}): {names[0]} .. {names[-1]}")
+            results = MatGPTQ.quantize_batch(hs)
+            for (name, h), (qw, sc, zp, perm) in zip(chunk, results):
+                self._save_and_replace_mat_gptq(name, h, qw, sc, zp, perm)
 
     def _quant_group(self, handles: Dict[str, Union[MatGPTQ, GPTQ]], shared_up_map: Optional[Dict[str, str]] = None):
         shared_up_map = shared_up_map or {}
         shared_up_targets = set(shared_up_map.values())
 
+        # 将同一层内同形状的 MatGPTQ 句柄（如 MoE 的 64 个 expert）按 (是否共享up, d_row, d_col) 归组批量量化
+        paired_groups = defaultdict(list)   # (d_row, d_col) -> [(gate_name, gate_h, up_name, up_h)]
+        solo_groups = defaultdict(list)     # (d_row, d_col) -> [(name, h)]
+        other_handles = []
+
         for handle_name, handle in handles.items():
-            # 与 gate_proj 共享 Hessian 的 up_proj 会紧跟在 gate_proj 处一起量化，这里跳过避免重复处理
             if handle_name in shared_up_targets:
                 continue
+            if isinstance(handle, MatGPTQ):
+                up_name = shared_up_map.get(handle_name)
+                if up_name is not None:
+                    paired_groups[(handle.d_row, handle.d_col)].append((handle_name, handle, up_name, handles[up_name]))
+                else:
+                    solo_groups[(handle.d_row, handle.d_col)].append((handle_name, handle))
+            else:
+                other_handles.append((handle_name, handle))
 
+        # 1) 成对共享 Hessian 的 gate_proj / up_proj：每次只为一个 chunk 克隆 Hessian，算完即释放
+        chunk_size = 32
+        for items in paired_groups.values():
+            for start in range(0, len(items), chunk_size):
+                chunk = items[start : start + chunk_size]
+                for _, gate_h, _, up_h in chunk:
+                    if gate_h.H is not None:
+                        up_h.H = gate_h.H.clone()
+                self._quant_batch_mat_gptq([(g_name, g_h) for g_name, g_h, _, _ in chunk], chunk_size=chunk_size)
+                self._quant_batch_mat_gptq([(u_name, u_h) for _, _, u_name, u_h in chunk], chunk_size=chunk_size)
+
+        # 2) 其余同形状 MatGPTQ 句柄（如全部 down_proj）直接批量量化
+        for items in solo_groups.values():
+            if len(items) > 1:
+                self._quant_batch_mat_gptq(items, chunk_size=chunk_size)
+            else:
+                self._quant_and_replace_one(items[0][0], items[0][1])
+
+        # 3) 非 MatGPTQ 句柄（如 GPTQ）沿用原单层路径
+        for handle_name, handle in other_handles:
             up_name = shared_up_map.get(handle_name)
             if up_name is not None:
-                # 在 gate_proj.quantize() 原地加阻尼前，先只为当前这 1 个 expert 克隆一份 Hessian 给 up_proj
                 up_handle = handles[up_name]
                 if handle.H is not None:
                     up_handle.H = handle.H.clone()
